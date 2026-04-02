@@ -55,6 +55,12 @@
 #define RP1_PIO_DMACTRL_DEFAULT	0x80000104
 #define RP1_PIO_DMA_WAIT_TIMEOUT_MS 10000
 #define RP1_PIO_TX_MMIO_FIFO_DEPTH_WORDS 8
+#define RP1_PIO_TX_MMIO_MAX_WORDS 16384
+
+static bool rp1_pio_tx_mmio_blind = true;
+module_param_named(tx_mmio_blind, rp1_pio_tx_mmio_blind, bool, 0644);
+MODULE_PARM_DESC(tx_mmio_blind,
+		 "Write the TX FIFO via host MMIO without firmware FIFO-level pacing; highest throughput but can block if the SM stops consuming");
 
 #define HANDLER(_n, _f) \
 	[_IOC_NR(PIO_IOC_ ## _n)] = { #_n, rp1_pio_ ## _f, _IOC_SIZE(PIO_IOC_ ## _n) }
@@ -113,6 +119,8 @@ struct rp1_pio_client {
 	uint32_t claimed_sms;
 	uint32_t claimed_instrs;
 	uint32_t claimed_dmas;
+	struct mutex mmio_lock;
+	u32 *mmio_words;
 	int error;
 };
 
@@ -753,14 +761,15 @@ static int rp1_pio_sm_tx_user_mmio(struct rp1_pio_client *client, uint sm,
 		.tx = true,
 	};
 	struct rp1_pio_device *pio = client->pio;
-	u32 words[RP1_PIO_TX_MMIO_FIFO_DEPTH_WORDS];
 	const char __user *src = userbuf;
 	size_t remaining = bytes;
 	unsigned long timeout;
 	int ret;
 
-	if (!pio->membase || !bytes || (bytes & 3))
+	if (!pio->membase || !client->mmio_words || !bytes || (bytes & 3))
 		return -EAGAIN;
+
+	mutex_lock(&client->mmio_lock);
 
 	timeout = jiffies + msecs_to_jiffies(RP1_PIO_DMA_WAIT_TIMEOUT_MS);
 
@@ -769,32 +778,48 @@ static int rp1_pio_sm_tx_user_mmio(struct rp1_pio_client *client, uint sm,
 		size_t chunk_words;
 		size_t chunk_bytes;
 
-		ret = rp1_pio_sm_fifo_state(client, &fifo_state);
-		if (ret < 0)
-			return (remaining == bytes) ? -EAGAIN : ret;
+		if (rp1_pio_tx_mmio_blind) {
+			chunk_words = min_t(size_t, remaining / sizeof(*client->mmio_words),
+					    RP1_PIO_TX_MMIO_MAX_WORDS);
+		} else {
+			ret = rp1_pio_sm_fifo_state(client, &fifo_state);
+			if (ret < 0) {
+				ret = (remaining == bytes) ? -EAGAIN : ret;
+				goto out_unlock;
+			}
 
-		free_words = RP1_PIO_TX_MMIO_FIFO_DEPTH_WORDS - fifo_state.level;
-		if (!free_words) {
-			if (time_after_eq(jiffies, timeout))
-				return -ETIMEDOUT;
-			cpu_relax();
-			continue;
+			free_words = RP1_PIO_TX_MMIO_FIFO_DEPTH_WORDS - fifo_state.level;
+			if (!free_words) {
+				if (time_after_eq(jiffies, timeout)) {
+					ret = -ETIMEDOUT;
+					goto out_unlock;
+				}
+				cpu_relax();
+				continue;
+			}
+
+			chunk_words = min(remaining / sizeof(*client->mmio_words), free_words);
 		}
 
-		chunk_words = min(remaining / sizeof(*words), free_words);
-		chunk_bytes = chunk_words * sizeof(*words);
-		if (copy_from_user(words, src, chunk_bytes))
-			return -EFAULT;
+		chunk_bytes = chunk_words * sizeof(*client->mmio_words);
+		if (copy_from_user(client->mmio_words, src, chunk_bytes)) {
+			ret = -EFAULT;
+			goto out_unlock;
+		}
 
 		iowrite32_rep(rp1_pio_sm_fifo_addr(pio, sm, RP1_PIO_DIR_TO_SM),
-			      words, chunk_words);
+			      client->mmio_words, chunk_words);
 
 		src += chunk_bytes;
 		remaining -= chunk_bytes;
 		timeout = jiffies + msecs_to_jiffies(RP1_PIO_DMA_WAIT_TIMEOUT_MS);
 	}
 
-	return 0;
+	ret = 0;
+
+out_unlock:
+	mutex_unlock(&client->mmio_lock);
+	return ret;
 }
 
 static int rp1_pio_sm_tx_user(struct rp1_pio_device *pio, struct dma_info *dma,
@@ -1120,6 +1145,14 @@ struct rp1_pio_client *rp1_pio_open(void)
 		return ERR_PTR(-ENOMEM);
 
 	client->pio = g_pio;
+	mutex_init(&client->mmio_lock);
+	client->mmio_words = kmalloc_array(RP1_PIO_TX_MMIO_MAX_WORDS,
+					   sizeof(*client->mmio_words),
+					   GFP_KERNEL);
+	if (!client->mmio_words) {
+		kfree(client);
+		return ERR_PTR(-ENOMEM);
+	}
 
 	return client;
 }
@@ -1165,6 +1198,7 @@ void rp1_pio_close(struct rp1_pio_client *client)
 
 	/* Reinitialise the SM? */
 
+	kfree(client->mmio_words);
 	kfree(client);
 }
 EXPORT_SYMBOL_GPL(rp1_pio_close);
