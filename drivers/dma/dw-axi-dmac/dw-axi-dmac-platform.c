@@ -52,16 +52,6 @@
 #define AXI_DMA_FLAG_HAS_RESETS		BIT(1)
 #define AXI_DMA_FLAG_USE_CFG2		BIT(2)
 
-static unsigned int dw_axi_dma_mem_burst_len = 16;
-module_param_named(mem_burst_len, dw_axi_dma_mem_burst_len, uint, 0644);
-MODULE_PARM_DESC(mem_burst_len,
-		 "Experimental: memory-side burst length for DMA slave transfers (1..1024, rounded down to a supported power of two)");
-
-static unsigned int dw_axi_dma_arwlen_override;
-module_param_named(arwlen_override, dw_axi_dma_arwlen_override, uint, 0644);
-MODULE_PARM_DESC(arwlen_override,
-		 "Experimental: override AXI ARLEN/AWLEN burst length for DMA slave transfers (0 keeps DT-configured limits)");
-
 static inline void
 axi_dma_iowrite32(struct axi_dma_chip *chip, u32 reg, u32 val)
 {
@@ -326,16 +316,6 @@ static u32 axi_dma_encode_msize(u32 max_burst)
 	return fls(max_burst) - 2;
 }
 
-static u32 axi_dma_sanitize_burst_len(u32 burst_len, u32 max_burst)
-{
-	if (burst_len <= 1)
-		return 1;
-	if (burst_len > max_burst)
-		burst_len = max_burst;
-
-	return rounddown_pow_of_two(burst_len);
-}
-
 static inline const char *axi_chan_name(struct axi_dma_chan *chan)
 {
 	return dma_chan_name(&chan->vc.chan);
@@ -589,21 +569,12 @@ static void axi_chan_start_first_queued(struct axi_dma_chan *chan)
 {
 	struct axi_dma_desc *desc;
 	struct virt_dma_desc *vd;
-	int i;
 
 	vd = vchan_next_desc(&chan->vc);
 	if (!vd)
 		return;
 
 	desc = vd_to_axi_desc(vd);
-	if (dmaengine_desc_test_reuse(&vd->tx)) {
-		for (i = 0; i < desc->nr_hw_descs; i++) {
-			u32 ctlhi = le32_to_cpu(desc->hw_desc[i].lli->ctl_hi);
-
-			desc->hw_desc[i].lli->ctl_hi = cpu_to_le32(ctlhi |
-							CH_CTL_H_LLI_VALID);
-		}
-	}
 	dev_vdbg(chan2dev(chan), "%s: started %u\n", axi_chan_name(chan),
 		vd->tx.cookie);
 	axi_chan_block_xfer_start(chan, desc);
@@ -767,8 +738,6 @@ static int dw_axi_dma_set_hw_desc(struct axi_dma_chan *chan,
 				  dma_addr_t mem_addr, size_t len)
 {
 	unsigned int data_width = BIT(chan->chip->dw->hdata->m_data_width);
-	u32 mem_burst_len;
-	u32 axi_burst_len = 0;
 	unsigned int reg_width;
 	unsigned int mem_width;
 	dma_addr_t device_addr;
@@ -782,8 +751,7 @@ static int dw_axi_dma_set_hw_desc(struct axi_dma_chan *chan,
 	mem_width = __ffs(data_width | mem_addr | len);
 
 	/* Use a reasonable upper limit otherwise residue reporting granularity grows large */
-	mem_burst_len = axi_dma_sanitize_burst_len(dw_axi_dma_mem_burst_len, 1024);
-	mem_burst_msize = axi_dma_encode_msize(mem_burst_len);
+	mem_burst_msize = axi_dma_encode_msize(16);
 
 	switch (chan->direction) {
 	case DMA_MEM_TO_DEV:
@@ -840,17 +808,8 @@ static int dw_axi_dma_set_hw_desc(struct axi_dma_chan *chan,
 
 	ctlhi = CH_CTL_H_LLI_VALID;
 
-	if (dw_axi_dma_arwlen_override) {
-		axi_burst_len = axi_dma_sanitize_burst_len(dw_axi_dma_arwlen_override,
-							   DWAXIDMAC_ARWLEN_MAX + 1);
-	} else if (chan->chip->dw->hdata->restrict_axi_burst_len) {
-		axi_burst_len = axi_dma_sanitize_burst_len(
-			chan->chip->dw->hdata->axi_rw_burst_len[chan->id],
-			DWAXIDMAC_ARWLEN_MAX + 1);
-	}
-
-	if (axi_burst_len) {
-		burst_len = axi_burst_len;
+	if (chan->chip->dw->hdata->restrict_axi_burst_len) {
+		burst_len = chan->chip->dw->hdata->axi_rw_burst_len[chan->id];
 		ctlhi |= CH_CTL_H_ARLEN_EN | CH_CTL_H_AWLEN_EN |
 			 burst_len << CH_CTL_H_ARLEN_POS |
 			 burst_len << CH_CTL_H_AWLEN_POS;
@@ -881,75 +840,30 @@ static int dw_axi_dma_set_hw_desc(struct axi_dma_chan *chan,
 	return 0;
 }
 
-static size_t axi_dma_calc_sg_segment_len(struct axi_dma_chan *chan,
-					  dma_addr_t mem_addr, size_t len,
-					  enum dma_transfer_direction direction)
+static size_t calculate_block_len(struct axi_dma_chan *chan,
+				  dma_addr_t dma_addr, size_t buf_len,
+				  enum dma_transfer_direction direction)
 {
-	u32 data_width = BIT(chan->chip->dw->hdata->m_data_width);
-	u32 reg_width, max_mem_width, mem_width;
-	size_t max_block_len, segment_len;
+	u32 data_width, reg_width, mem_width;
+	size_t axi_block_ts, block_len;
+
+	axi_block_ts = chan->chip->dw->hdata->block_size[chan->id];
 
 	switch (direction) {
 	case DMA_MEM_TO_DEV:
-		reg_width = __ffs(chan->config.dst_addr_width);
-		max_mem_width = __ffs(data_width | mem_addr);
+		data_width = BIT(chan->chip->dw->hdata->m_data_width);
+		mem_width = __ffs(data_width | dma_addr | buf_len);
+		block_len = axi_block_ts << mem_width;
 		break;
 	case DMA_DEV_TO_MEM:
 		reg_width = __ffs(chan->config.src_addr_width);
-		max_mem_width = __ffs(data_width | mem_addr);
-		if (chan->config.dst_addr_width)
-			max_mem_width = min(max_mem_width,
-					    (u32)__ffs(chan->config.dst_addr_width));
+		block_len = axi_block_ts << reg_width;
 		break;
 	default:
-		return 0;
+		block_len = 0;
 	}
 
-	if (len % BIT(reg_width))
-		return 0;
-
-	for (mem_width = max_mem_width; ; mem_width--) {
-		u32 align_width = max(mem_width, reg_width);
-
-		/*
-		 * Keep the bulk of a transfer on the widest memory width the
-		 * current address can sustain, then let a short tail fall back
-		 * to a narrower width instead of penalising the whole SG entry.
-		 */
-		max_block_len = (size_t)chan->chip->dw->hdata->block_size[chan->id]
-			<< mem_width;
-		segment_len = min_t(size_t, len, max_block_len);
-		segment_len = round_down(segment_len, BIT(align_width));
-		if (segment_len)
-			return segment_len;
-
-		if (!mem_width)
-			break;
-	}
-
-	return 0;
-}
-
-static int axi_dma_count_sg_segments(struct axi_dma_chan *chan,
-				     dma_addr_t mem_addr, size_t len,
-				     enum dma_transfer_direction direction)
-{
-	int segments = 0;
-
-	while (len) {
-		size_t segment_len;
-
-		segment_len = axi_dma_calc_sg_segment_len(chan, mem_addr, len,
-							      direction);
-		if (!segment_len)
-			return -EINVAL;
-
-		segments++;
-		mem_addr += segment_len;
-		len -= segment_len;
-	}
-
-	return segments;
+	return block_len;
 }
 
 static struct dma_async_tx_descriptor *
@@ -962,27 +876,25 @@ dw_axi_dma_chan_prep_cyclic(struct dma_chan *dchan, dma_addr_t dma_addr,
 	struct axi_dma_hw_desc *hw_desc = NULL;
 	struct axi_dma_desc *desc = NULL;
 	dma_addr_t src_addr = dma_addr;
-	u32 num_periods;
-	u32 total_segments = 0;
-	unsigned int i, loop = 0;
-	size_t segment_len;
-	int status, segments;
+	u32 num_periods, num_segments;
+	size_t axi_block_len;
+	u32 total_segments;
+	u32 segment_len;
+	unsigned int i;
+	int status;
 	u64 llp = 0;
 	u8 lms = 0; /* Select AXI0 master for LLI fetching */
 
-	if (!period_len || !buf_len || (buf_len % period_len))
+	num_periods = buf_len / period_len;
+
+	axi_block_len = calculate_block_len(chan, dma_addr, buf_len, direction);
+	if (axi_block_len == 0)
 		return NULL;
 
-	num_periods = buf_len / period_len;
-	for (i = 0; i < num_periods; i++) {
-		segments = axi_dma_count_sg_segments(chan, src_addr, period_len,
-						     direction);
-		if (segments < 0)
-			return NULL;
+	num_segments = DIV_ROUND_UP(period_len, axi_block_len);
+	segment_len = DIV_ROUND_UP(period_len, num_segments);
 
-		total_segments += segments;
-		src_addr += period_len;
-	}
+	total_segments = num_periods * num_segments;
 
 	desc = axi_desc_alloc(total_segments);
 	if (unlikely(!desc))
@@ -992,47 +904,35 @@ dw_axi_dma_chan_prep_cyclic(struct dma_chan *dchan, dma_addr_t dma_addr,
 	desc->chan = chan;
 	chan->cyclic = true;
 	desc->length = 0;
+	desc->period_len = period_len;
 
-	src_addr = dma_addr;
-	for (i = 0; i < num_periods; i++) {
-		size_t period_remaining = period_len;
+	for (i = 0; i < total_segments; i++) {
+		hw_desc = &desc->hw_desc[i];
 
-		while (period_remaining) {
-			segment_len = axi_dma_calc_sg_segment_len(chan, src_addr,
-								  period_remaining,
-								  direction);
-			if (!segment_len) {
-				status = -EINVAL;
-				goto err_desc_get;
-			}
+		status = dw_axi_dma_set_hw_desc(chan, hw_desc, src_addr,
+						segment_len);
+		if (status < 0)
+			goto err_desc_get;
 
-			hw_desc = &desc->hw_desc[loop++];
-			status = dw_axi_dma_set_hw_desc(chan, hw_desc, src_addr,
-							segment_len);
-			if (status < 0)
-				goto err_desc_get;
+		desc->length += hw_desc->len;
+		/* Set end-of-link to the linked descriptor, so that cyclic
+		 * callback function can be triggered during interrupt.
+		 */
+		set_desc_last(hw_desc);
 
-			desc->length += hw_desc->len;
-			/* Trigger a cyclic completion test after each segment. */
-			set_desc_last(hw_desc);
-
-			src_addr += segment_len;
-			period_remaining -= segment_len;
-		}
-
-		desc->hw_desc[loop - 1].period_end = true;
+		src_addr += segment_len;
 	}
 
-	desc->nr_hw_descs = loop;
+	desc->nr_hw_descs = total_segments;
 
 	llp = desc->hw_desc[0].llp;
 
 	/* Managed transfer list */
 	do {
-		hw_desc = &desc->hw_desc[--loop];
+		hw_desc = &desc->hw_desc[--total_segments];
 		write_desc_llp(hw_desc, llp | lms);
 		llp = hw_desc->llp;
-	} while (loop);
+	} while (total_segments);
 
 	dw_axi_dma_set_hw_channel(chan, true);
 
@@ -1054,27 +954,29 @@ dw_axi_dma_chan_prep_slave_sg(struct dma_chan *dchan, struct scatterlist *sgl,
 	struct axi_dma_chan *chan = dchan_to_axi_dma_chan(dchan);
 	struct axi_dma_hw_desc *hw_desc = NULL;
 	struct axi_dma_desc *desc = NULL;
+	u32 num_segments, segment_len;
 	unsigned int loop = 0;
 	struct scatterlist *sg;
-	size_t len, segment_len;
-	u32 num_sgs = 0;
+	size_t axi_block_len;
+	u32 len, num_sgs = 0;
 	unsigned int i;
 	dma_addr_t mem;
-	int status, segments;
+	int status;
 	u64 llp = 0;
 	u8 lms = 0; /* Select AXI0 master for LLI fetching */
 
 	if (unlikely(!is_slave_direction(direction) || !sg_len))
 		return NULL;
 
-	for_each_sg(sgl, sg, sg_len, i) {
-		segments = axi_dma_count_sg_segments(chan, sg_dma_address(sg),
-						     sg_dma_len(sg), direction);
-		if (segments < 0)
-			return NULL;
+	mem = sg_dma_address(sgl);
+	len = sg_dma_len(sgl);
 
-		num_sgs += segments;
-	}
+	axi_block_len = calculate_block_len(chan, mem, len, direction);
+	if (axi_block_len == 0)
+		return NULL;
+
+	for_each_sg(sgl, sg, sg_len, i)
+		num_sgs += DIV_ROUND_UP(sg_dma_len(sg), axi_block_len);
 
 	desc = axi_desc_alloc(num_sgs);
 	if (unlikely(!desc))
@@ -1087,15 +989,13 @@ dw_axi_dma_chan_prep_slave_sg(struct dma_chan *dchan, struct scatterlist *sgl,
 	for_each_sg(sgl, sg, sg_len, i) {
 		mem = sg_dma_address(sg);
 		len = sg_dma_len(sg);
+		num_segments = DIV_ROUND_UP(sg_dma_len(sg), axi_block_len);
+		if (!num_segments)
+			continue;
 
-		while (len) {
-			segment_len = axi_dma_calc_sg_segment_len(chan, mem, len,
-								  direction);
-			if (!segment_len) {
-				status = -EINVAL;
-				goto err_desc_get;
-			}
+		segment_len = DIV_ROUND_UP(sg_dma_len(sg), num_segments);
 
+		do {
 			hw_desc = &desc->hw_desc[loop++];
 			status = dw_axi_dma_set_hw_desc(chan, hw_desc, mem, segment_len);
 			if (status < 0)
@@ -1104,7 +1004,7 @@ dw_axi_dma_chan_prep_slave_sg(struct dma_chan *dchan, struct scatterlist *sgl,
 			desc->length += hw_desc->len;
 			len -= segment_len;
 			mem += segment_len;
-		}
+		} while (len >= segment_len);
 	}
 
 	desc->nr_hw_descs = loop;
@@ -1344,14 +1244,13 @@ static void axi_chan_block_xfer_complete(struct axi_dma_chan *chan)
 					hw_desc->lli->ctl_hi |= CH_CTL_H_LLI_VALID;
 					desc->completed_blocks = i;
 
-					if (hw_desc->period_end)
+					if (((hw_desc->len * (i + 1)) % desc->period_len) == 0)
 						vchan_cyclic_callback(vd);
 					break;
 				}
 			}
 
-			if (chan->cyclic && !chan->is_paused)
-				axi_chan_enable(chan);
+			axi_chan_enable(chan);
 		}
 	} else {
 		/* Remove the completed descriptor from issued list before completing */
@@ -1600,7 +1499,7 @@ static struct dma_chan *dw_axi_dma_of_xlate(struct of_phandle_args *dma_spec,
 {
 	struct dw_axi_dma *dw = ofdma->of_dma_data;
 	struct axi_dma_chan *chan;
-	uint32_t chan_flags_all = 0;
+	uint32_t chan_flags_all;
 	uint32_t busy_channels;
 	struct dma_chan *dchan;
 	dma_cap_mask_t mask;
@@ -1863,7 +1762,6 @@ static int dw_probe(struct platform_device *pdev)
 	dw->dma.directions = BIT(DMA_MEM_TO_MEM);
 	dw->dma.directions |= BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
 	dw->dma.residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
-	dw->dma.descriptor_reuse = true;
 
 	dw->dma.dev = chip->dev;
 	dw->dma.device_tx_status = dma_chan_tx_status;
@@ -1882,20 +1780,20 @@ static int dw_probe(struct platform_device *pdev)
 	dw->dma.device_prep_dma_cyclic = dw_axi_dma_chan_prep_cyclic;
 
 	/*
-	 * The hardware block-size properties are expressed in transfer units,
-	 * so expose the DMA mapping limit in bytes on the widest memory port.
-	 * Keep the smallest per-channel limit as the device-wide cap.
+	 * Synopsis DesignWare AxiDMA datasheet mentioned Maximum
+	 * supported blocks is 1024. Device register width is 4 bytes.
+	 * Therefore, set constraint to 1024 * 4.
+	 * However, if all channels specify a greater value, use that instead.
 	 */
 
 	dw->dma.dev->dma_parms = &dw->dma_parms;
 	max_seg_size = UINT_MAX;
 	for (i = 0; i < dw->hdata->nr_channels; i++) {
-		size_t block_size = chip->dw->hdata->block_size[i];
+		unsigned int block_size = chip->dw->hdata->block_size[i];
 
 		if (!block_size)
 			block_size = MAX_BLOCK_SIZE;
-		block_size <<= chip->dw->hdata->m_data_width;
-		max_seg_size = min_t(unsigned int, block_size, max_seg_size);
+		max_seg_size = min(block_size, max_seg_size);
 	}
 
 	dma_set_max_seg_size(&pdev->dev, max_seg_size);

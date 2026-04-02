@@ -9,8 +9,6 @@
 
 #include <uapi/misc/rp1_pio_if.h>
 
-struct device;
-
 #define PARAM_WARNINGS_ENABLED 1
 
 #ifdef DEBUG
@@ -187,18 +185,11 @@ void rp1_pio_close(struct rp1_pio_client *client);
 void rp1_pio_set_error(struct rp1_pio_client *client, int err);
 int rp1_pio_get_error(const struct rp1_pio_client *client);
 void rp1_pio_clear_error(struct rp1_pio_client *client);
-/*
- * Passing buf_size=0 and buf_count=0 configures the DMA channel without
- * allocating internal bounce buffers so kernel clients can supply dma_addr
- * values directly to rp1_pio_sm_xfer_data().
- */
 int rp1_pio_sm_config_xfer(struct rp1_pio_client *client, uint sm, uint dir,
 			   uint buf_size, uint buf_count);
 int rp1_pio_sm_xfer_data(struct rp1_pio_client *client, uint sm, uint dir,
 			 uint data_bytes, void *data, dma_addr_t dma_addr,
 			 void (*callback)(void *param), void *param);
-struct device *rp1_pio_sm_get_dma_device(struct rp1_pio_client *client,
-					 uint sm, uint dir);
 
 int rp1_pio_can_add_program(struct rp1_pio_client *client, void *param);
 int rp1_pio_add_program(struct rp1_pio_client *client, void *param);
@@ -273,12 +264,6 @@ static inline int pio_sm_xfer_data(struct rp1_pio_client *client, uint sm, uint 
 				   void (*callback)(void *param), void *param)
 {
 	return rp1_pio_sm_xfer_data(client, sm, dir, data_bytes, data, dma_addr, callback, param);
-}
-
-static inline struct device *pio_sm_get_dma_device(struct rp1_pio_client *client,
-						   uint sm, uint dir)
-{
-	return rp1_pio_sm_get_dma_device(client, sm, dir);
 }
 
 static inline struct fp24_8 make_fp24_8(uint mul, uint div)

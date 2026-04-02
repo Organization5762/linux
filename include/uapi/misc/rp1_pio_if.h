@@ -7,7 +7,6 @@
 #define _PIO_RP1_IF_H
 
 #include <linux/ioctl.h>
-#include <linux/types.h>
 
 #define RP1_PIO_INSTRUCTION_COUNT   32
 #define RP1_PIO_SM_COUNT            4
@@ -182,60 +181,6 @@ struct rp1_pio_sm_xfer_data32_args {
 	void *data;
 };
 
-struct rp1_pio_xfer_vec32 {
-	__aligned_u64 data;
-	__u32 data_bytes;
-	__u32 reserved;
-};
-
-struct rp1_pio_sm_xfer_data32v_args {
-	__u16 sm;
-	__u16 dir;
-	__u32 count;
-	__aligned_u64 vectors;
-};
-
-struct rp1_pio_sm_set_stream_args {
-	__u16 sm;
-	__u16 dir;
-	__u16 enable;
-	__u16 reserved;
-};
-
-struct rp1_pio_sm_tx_sync_args {
-	__u16 sm;
-	__u16 reserved;
-	__u32 flags;
-};
-
-struct rp1_pio_sm_stream_info_args {
-	__u16 sm;
-	__u16 reserved;
-	__u32 slot_bytes;
-	__u32 slot_stride;
-	__u32 slot_count;
-	__u32 mmap_bytes;
-};
-
-struct rp1_pio_sm_stream_commit_args {
-	__u16 sm;
-	__u16 reserved;
-	__u32 data_bytes;
-};
-
-struct rp1_pio_sm_fifo_map_info_args {
-	__u16 sm;
-	__u16 dir;
-	__u32 mmap_offset;
-	__u32 mmap_wc_offset;
-	__u32 mmap_bytes;
-	__u32 fifo_offset;
-	__u32 reserved;
-};
-
-#define RP1_PIO_TX_SYNC_WAIT_DMA   ((__u32)1u << 0)
-#define RP1_PIO_TX_SYNC_DRAIN_FIFO ((__u32)1u << 1)
-
 struct rp1_access_hw_args {
 	uint32_t addr;
 	uint32_t len;
@@ -248,12 +193,6 @@ struct rp1_access_hw_args {
 #define PIO_IOC_SM_XFER_DATA _IOW(PIO_IOC_MAGIC, 1, struct rp1_pio_sm_xfer_data_args)
 #define PIO_IOC_SM_XFER_DATA32 _IOW(PIO_IOC_MAGIC, 2, struct rp1_pio_sm_xfer_data32_args)
 #define PIO_IOC_SM_CONFIG_XFER32 _IOW(PIO_IOC_MAGIC, 3, struct rp1_pio_sm_config_xfer32_args)
-#define PIO_IOC_SM_XFER_DATA32V _IOW(PIO_IOC_MAGIC, 4, struct rp1_pio_sm_xfer_data32v_args)
-#define PIO_IOC_SM_SET_STREAM _IOW(PIO_IOC_MAGIC, 5, struct rp1_pio_sm_set_stream_args)
-#define PIO_IOC_SM_TX_SYNC _IOW(PIO_IOC_MAGIC, 6, struct rp1_pio_sm_tx_sync_args)
-#define PIO_IOC_SM_GET_STREAM_INFO _IOWR(PIO_IOC_MAGIC, 7, struct rp1_pio_sm_stream_info_args)
-#define PIO_IOC_SM_STREAM_COMMIT _IOW(PIO_IOC_MAGIC, 58, struct rp1_pio_sm_stream_commit_args)
-#define PIO_IOC_SM_GET_FIFO_MAP_INFO _IOWR(PIO_IOC_MAGIC, 59, struct rp1_pio_sm_fifo_map_info_args)
 
 #define PIO_IOC_READ_HW _IOW(PIO_IOC_MAGIC, 8, struct rp1_access_hw_args)
 #define PIO_IOC_WRITE_HW _IOW(PIO_IOC_MAGIC, 9, struct rp1_access_hw_args)

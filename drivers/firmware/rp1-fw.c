@@ -11,7 +11,6 @@
 #include <linux/kref.h>
 #include <linux/mailbox_client.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -33,7 +32,6 @@ struct rp1_firmware {
 	uint32_t __iomem *buf;	/* The shared buffer */
 	u32 buf_size;		/* The size of the shared buffer */
 	struct completion c;
-	struct mutex transaction_lock; /* Serializes access to shared mailbox buffer */
 
 	struct kref consumers;
 };
@@ -42,6 +40,8 @@ struct rp1_get_feature_resp {
 	uint32_t op_base;
 	uint32_t op_count;
 };
+
+static DEFINE_MUTEX(transaction_lock);
 
 static const struct of_device_id rp1_firmware_of_match[] = {
 	{ .compatible = "raspberrypi,rp1-firmware", },
@@ -72,10 +72,9 @@ int rp1_firmware_message(struct rp1_firmware *fw, uint16_t op,
 	if (data_len + 4 > fw->buf_size)
 		return -EINVAL;
 
-	mutex_lock(&fw->transaction_lock);
+	mutex_lock(&transaction_lock);
 
-	if (data_len)
-		memcpy_toio(&fw->buf[1], data, data_len);
+	memcpy_toio(&fw->buf[1], data, data_len);
 	writel((op << 16) | data_len, fw->buf);
 
 	reinit_completion(&fw->c);
@@ -94,13 +93,12 @@ int rp1_firmware_message(struct rp1_firmware *fw, uint16_t op,
 		if (rc & 0x80000000) {
 			ret = (int32_t)rc;
 		} else {
-			ret = min_t(u32, rc, resp_space);
-			if (ret)
-				memcpy_fromio(resp, &fw->buf[1], ret);
+			ret = min(rc, resp_space);
+			memcpy_fromio(resp, &fw->buf[1], ret);
 		}
 	}
 
-	mutex_unlock(&fw->transaction_lock);
+	mutex_unlock(&transaction_lock);
 
 	return ret;
 }
@@ -259,7 +257,6 @@ static int rp1_firmware_probe(struct platform_device *pdev)
 	fw->cl.dev = dev;
 	fw->cl.rx_callback = response_callback;
 	fw->cl.tx_block = false;
-	mutex_init(&fw->transaction_lock);
 
 	fw->chan = mbox_request_channel(&fw->cl, RP1_MAILBOX_FIRMWARE);
 	if (IS_ERR(fw->chan)) {

@@ -37,7 +37,6 @@
 #define HW_CLR_BITS			0x00003000
 
 #define MAX_CHANS	4 /* 32 is the hardware limit */
-#define RP1_MBOX_EVENT_MASK	GENMASK(MAX_CHANS - 1, 0)
 
 struct rp1_mbox {
 	void __iomem *regs;
@@ -60,19 +59,10 @@ static irqreturn_t rp1_mbox_irq(int irq, void *dev_id)
 	struct rp1_mbox *mbox = dev_id;
 	struct mbox_chan *chan;
 	unsigned int doorbell;
-	u32 raw_evs;
-	u32 invalid_evs;
-	u32 evs;
+	unsigned int evs;
 
-	raw_evs = readl(mbox->regs + SYSCFG_HOST_EVENT_IRQ);
-	writel(raw_evs, mbox->regs + SYSCFG_HOST_EVENTS + HW_CLR_BITS);
-	evs = raw_evs & RP1_MBOX_EVENT_MASK;
-	invalid_evs = raw_evs & ~((u32)RP1_MBOX_EVENT_MASK);
-
-	if (unlikely(invalid_evs))
-		dev_warn_ratelimited(mbox->controller.dev,
-				     "ignoring unsupported mailbox event bits 0x%08x\n",
-				     invalid_evs);
+	evs = readl(mbox->regs + SYSCFG_HOST_EVENT_IRQ);
+	writel(evs, mbox->regs + SYSCFG_HOST_EVENTS + HW_CLR_BITS);
 
 	while (evs) {
 		doorbell = __ffs(evs);

@@ -1062,7 +1062,6 @@
 				   <&rp1_dma RP1_DMA_PIO_CH2_TX>, <&rp1_dma RP1_DMA_PIO_CH2_RX>,
 				   <&rp1_dma RP1_DMA_PIO_CH3_TX>, <&rp1_dma RP1_DMA_PIO_CH3_RX>;
 			dma-names = "tx0", "rx0", "tx1", "rx1", "tx2", "rx2", "tx3", "rx3";
-			sram = <&rp1_pio_sram>;
 			status = "disabled";
 		};
 
@@ -1112,7 +1111,7 @@
 			snps,data-width = <4>; // (8 << 4) == 128 bits
 			snps,block-size = <0x40000 0x40000 0x40000 0x40000 0x40000 0x40000 0x40000 0x40000>;
 			snps,priority = <0 1 2 3 4 5 6 7>;
-			snps,axi-max-burst-len = <16 16 4 4 4 4 4 4>;
+			snps,axi-max-burst-len = <8 8 4 4 4 4 4 4>;
 			status = "disabled";
 		};
 
@@ -1236,12 +1235,6 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 			ranges = <0  0xc0 0x40400000  0x10000>;
-
-			rp1_pio_sram: pio-sram@0 {
-				reg = <0x0 0xff00>;
-				pool;
-				label = "rp1-pio";
-			};
 
 			rp1_fw_shmem: shmem@ff00 {
 				compatible = "raspberrypi,rp1-shmem";
