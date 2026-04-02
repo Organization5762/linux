@@ -11,6 +11,7 @@
 
 #include <linux/cdev.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/fcntl.h>
@@ -36,7 +37,10 @@ struct ws2812_pio_rp1_state {
 	uint		sm;
 	uint		offset;
 
+	struct device	*dma_dev;
 	u8		*buffer;
+	dma_addr_t	buffer_dma_addr;
+	size_t		buffer_size;
 	u8		*pixbuf;
 	u32		pixbuf_size;
 	u32		write_end;
@@ -165,10 +169,24 @@ static void ws2812_dma_complete(void *param)
 	complete(&state->dma_completion);
 }
 
+static void ws2812_pio_rp1_free_dma_buffer(struct ws2812_pio_rp1_state *state)
+{
+	if (!state->buffer || !state->dma_dev)
+		return;
+
+	dma_free_coherent(state->dma_dev, state->buffer_size, state->buffer,
+			  state->buffer_dma_addr);
+	state->buffer = NULL;
+	state->buffer_dma_addr = 0;
+	state->buffer_size = 0;
+	state->dma_dev = NULL;
+}
+
 static void ws2812_update_leds(struct ws2812_pio_rp1_state *state, uint length)
 {
 	init_completion(&state->dma_completion);
-	if (!pio_sm_xfer_data(state->pio, state->sm, PIO_DIR_TO_SM, length, state->buffer, 0,
+	if (!pio_sm_xfer_data(state->pio, state->sm, PIO_DIR_TO_SM, length,
+			      state->buffer, state->buffer_dma_addr,
 			      (void (*)(void *))ws2812_dma_complete, state)) {
 		wait_for_completion(&state->dma_completion);
 		usleep_range(RESET_US, RESET_US + 100);
@@ -350,10 +368,6 @@ static int ws2812_pio_rp1_probe(struct platform_device *pdev)
 	if (state->pixbuf == NULL)
 		return -ENOMEM;
 
-	state->buffer = devm_kmalloc(dev, state->num_leds * PIXEL_BYTES, GFP_KERNEL);
-	if (state->buffer == NULL)
-		return -ENOMEM;
-
 	ret = of_property_read_string(np, "dev-name", &dev_name);
 	if (ret) {
 		pr_err("Failed to read 'dev-name' property\n");
@@ -379,7 +393,28 @@ static int ws2812_pio_rp1_probe(struct platform_device *pdev)
 		goto fail_pio;
 	}
 
-	pio_sm_config_xfer(state->pio, state->sm, PIO_DIR_TO_SM, state->num_leds * sizeof(int), 1);
+	/* Use caller-owned DMA memory instead of an rp1_pio bounce buffer. */
+	ret = pio_sm_config_xfer(state->pio, state->sm, PIO_DIR_TO_SM, 0, 0);
+	if (ret < 0) {
+		dev_err(dev, "Failed to configure PIO DMA channel (%d)\n", ret);
+		goto fail_pio;
+	}
+
+	state->dma_dev = pio_sm_get_dma_device(state->pio, state->sm, PIO_DIR_TO_SM);
+	if (!state->dma_dev) {
+		ret = -ENODEV;
+		dev_err(dev, "Failed to resolve PIO DMA device\n");
+		goto fail_pio;
+	}
+
+	state->buffer_size = state->num_leds * PIXEL_BYTES;
+	state->buffer = dma_alloc_coherent(state->dma_dev, state->buffer_size,
+					   &state->buffer_dma_addr, GFP_KERNEL);
+	if (!state->buffer) {
+		ret = -ENOMEM;
+		dev_err(dev, "Failed to allocate WS2812 DMA buffer\n");
+		goto fail_pio;
+	}
 
 	pio_sm_clear_fifos(state->pio, state->sm);
 	pio_sm_set_clkdiv(state->pio, state->sm, make_fp24_8(1, 1));
@@ -459,6 +494,7 @@ fail_chrdev:
 fail_mutex:
 	mutex_unlock(&ws2812_pio_mutex);
 fail_pio:
+	ws2812_pio_rp1_free_dma_buffer(state);
 	pio_close(state->pio);
 
 	return ret;
@@ -483,6 +519,7 @@ static void ws2812_pio_rp1_remove(struct platform_device *pdev)
 	}
 	mutex_unlock(&ws2812_pio_mutex);
 
+	ws2812_pio_rp1_free_dma_buffer(state);
 	pio_close(state->pio);
 }
 

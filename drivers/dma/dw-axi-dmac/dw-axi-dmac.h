@@ -95,6 +95,7 @@ struct axi_dma_hw_desc {
 	struct axi_dma_lli	*lli;
 	dma_addr_t		llp;
 	u32			len;
+	bool			period_end;
 };
 
 struct axi_dma_desc {
@@ -104,7 +105,6 @@ struct axi_dma_desc {
 	struct axi_dma_chan		*chan;
 	u32				completed_blocks;
 	u32				length;
-	u32				period_len;
 	u32				nr_hw_descs;
 };
 

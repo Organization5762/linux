@@ -295,6 +295,7 @@ static int rp1dpi_pio_csync_prog(struct rp1_dpi *dpi,
 static int rp1dpi_pio_claim_all_start_timers(struct rp1_dpi *dpi,
 					     struct drm_display_mode const *mode)
 {
+	const u32 timer_mask = BIT(1) | BIT(2) | BIT(3);
 	static const u16 instructions[2][4] = {
 		{ 0xa022, 0x2083, 0x0042, 0xc010 }, /* posedge */
 		{ 0xa022, 0x2003, 0x0042, 0xc010 }, /* negedge */
@@ -305,7 +306,7 @@ static int rp1dpi_pio_claim_all_start_timers(struct rp1_dpi *dpi,
 		.origin = -1
 	};
 	u32 tc[3], sysclk, dpiclk;
-	int offset, i;
+	int offset, i, ret;
 
 	dpiclk = clk_get_rate(dpi->clocks[RP1DPI_CLK_DPI]);
 	if (!dpiclk)
@@ -334,10 +335,17 @@ static int rp1dpi_pio_claim_all_start_timers(struct rp1_dpi *dpi,
 		pio_sm_put(dpi->pio, i + 1, tc[i] - 4);
 		pio_sm_exec(dpi->pio, i + 1, pio_encode_pull(false, false));
 		pio_sm_exec(dpi->pio, i + 1, pio_encode_out(pio_y, 32));
-		pio_sm_set_enabled(dpi->pio, i + 1, true);
 	}
 
-	return 0;
+	/*
+	 * Restart the timers' clock dividers and enable them together so the
+	 * relative phase between their IRQs is not skewed by sequential starts.
+	 */
+	ret = pio_clkdiv_restart_sm_mask(dpi->pio, timer_mask);
+	if (ret < 0)
+		return ret;
+
+	return pio_enable_sm_in_sync_mask(dpi->pio, timer_mask);
 }
 
 /*
