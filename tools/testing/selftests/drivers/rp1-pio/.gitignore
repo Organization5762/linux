@@ -1,0 +1,37 @@
+
+# Root-level .s files here are source payloads consumed by TEST_FILES, not
+# generated assembly. Most archived one-off experiments stay ignored, but the
+# audited demoted payloads must be versioned so clean checkouts pass the static
+# archive guard.
+!/*.s
+!/archive/failed-experiments-20260430/*.s
+
+/.artifacts-static-audit.log
+/.artifacts/
+/results/
+
+/*.bin
+/*.elf
+/*.o
+/rp1_core1_launch_mem
+/rp1_hub75_budget
+/rp1_hub75_cycle_state32
+/rp1_hub75_pack
+/rp1_hub75_seed_rgb6_bytes
+/rp1_hub75_seed_rgb_masks
+/rp1_hub75_seed_rows
+/rp1_hub75_seed_state32
+/rp1_hub75_sram_publish_bench
+/rp1_hub75_uapi_layout
+/rp1_mmio_poke32
+/rp1_mmio_read32
+/rp1_pio_bench
+/rp1_pio_ioctl_diag
+/rp1_pio_read_hw
+/rp1_sram_counter
+/rp1_sram_dump
+/rp1_sram_poke32
+/rp1_sram_read32
+/rp1_sram_write_bench
+/__pycache__/
+*.pyc

@@ -21,6 +21,7 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/ioctl.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pio_rp1.h>
@@ -52,6 +53,11 @@
 
 #define RP1_PIO_DMACTRL_DEFAULT	0x80000104
 
+static unsigned int rp1_pio_dma_wait_timeout_ms = 5000;
+module_param_named(dma_wait_timeout_ms, rp1_pio_dma_wait_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(dma_wait_timeout_ms,
+		 "Timeout in milliseconds while waiting for DMA bounce or completion events");
+
 #define HANDLER(_n, _f) \
 	[_IOC_NR(PIO_IOC_ ## _n)] = { #_n, rp1_pio_ ## _f, _IOC_SIZE(PIO_IOC_ ## _n) }
 
@@ -80,6 +86,13 @@ struct dma_info {
 	size_t buf_count;
 	unsigned int head_idx;
 	unsigned int tail_idx;
+	u8 sm;
+	u8 dir;
+	char chan_name[4];
+	unsigned long xfer_start_jiffies;
+	size_t xfer_total_bytes;
+	size_t xfer_submitted_bytes;
+	size_t xfer_last_submit_bytes;
 	struct dma_buf_info bufs[DMA_BOUNCE_BUFFER_COUNT];
 };
 
@@ -112,6 +125,85 @@ struct rp1_pio_client {
 };
 
 static struct rp1_pio_device *g_pio;
+
+static const char *rp1_pio_dir_name(unsigned int dir)
+{
+	switch (dir) {
+	case RP1_PIO_DIR_TO_SM:
+		return "tx";
+	case RP1_PIO_DIR_FROM_SM:
+		return "rx";
+	default:
+		return "?";
+	}
+}
+
+static void rp1_pio_dma_start_xfer(struct dma_info *dma, size_t bytes,
+				   bool reset_queue)
+{
+	if (reset_queue) {
+		dma->head_idx = 0;
+		dma->tail_idx = 0;
+	}
+
+	dma->xfer_start_jiffies = jiffies;
+	dma->xfer_total_bytes = bytes;
+	dma->xfer_submitted_bytes = 0;
+	dma->xfer_last_submit_bytes = 0;
+}
+
+static unsigned long rp1_pio_dma_elapsed_ms(struct dma_info *dma)
+{
+	if (!dma->xfer_start_jiffies)
+		return 0;
+
+	return jiffies_to_msecs(jiffies - dma->xfer_start_jiffies);
+}
+
+static unsigned int rp1_pio_dma_outstanding(struct dma_info *dma)
+{
+	return dma->head_idx - dma->tail_idx;
+}
+
+static const char *rp1_pio_dma_chan_name(struct dma_info *dma)
+{
+	if (!dma->chan)
+		return "unbound";
+
+	return dma_chan_name(dma->chan);
+}
+
+static void rp1_pio_log_dma_state(struct device *dev, struct dma_info *dma,
+				  const char *event, long ret)
+{
+	dev_err(dev,
+		"%s: sm=%u dir=%s chan=%s req=%s buf_size=%zu buf_count=%zu "
+		"head=%u tail=%u outstanding=%u total_bytes=%zu "
+		"submitted_bytes=%zu last_submit_bytes=%zu elapsed_ms=%lu "
+		"timeout_ms=%u ret=%ld\n",
+		event, dma->sm, rp1_pio_dir_name(dma->dir),
+		rp1_pio_dma_chan_name(dma), dma->chan_name,
+		dma->buf_size, dma->buf_count, dma->head_idx, dma->tail_idx,
+		rp1_pio_dma_outstanding(dma), dma->xfer_total_bytes,
+		dma->xfer_submitted_bytes, dma->xfer_last_submit_bytes,
+		rp1_pio_dma_elapsed_ms(dma), rp1_pio_dma_wait_timeout_ms, ret);
+}
+
+static void rp1_pio_log_dma_submit(struct device *dev, struct dma_info *dma,
+				   dma_cookie_t cookie)
+{
+	dev_dbg(dev,
+		"DMA submitted: sm=%u dir=%s chan=%s req=%s buf_size=%zu "
+		"buf_count=%zu head=%u tail=%u outstanding=%u total_bytes=%zu "
+		"submitted_bytes=%zu last_submit_bytes=%zu elapsed_ms=%lu "
+		"cookie=%d\n",
+		dma->sm, rp1_pio_dir_name(dma->dir),
+		rp1_pio_dma_chan_name(dma), dma->chan_name,
+		dma->buf_size, dma->buf_count, dma->head_idx, dma->tail_idx,
+		rp1_pio_dma_outstanding(dma), dma->xfer_total_bytes,
+		dma->xfer_submitted_bytes, dma->xfer_last_submit_bytes,
+		rp1_pio_dma_elapsed_ms(dma), cookie);
+}
 
 static int rp1_pio_message(struct rp1_pio_device *pio,
 			   uint16_t op, const void *data, unsigned int data_len)
@@ -637,6 +729,8 @@ static int rp1_pio_sm_config_xfer_internal(struct rp1_pio_client *client, uint s
 	spin_unlock(&pio->lock);
 
 	dma->buf_size = buf_size;
+	dma->sm = sm;
+	dma->dir = dir;
 	/* Round up the allocations */
 	buf_size = ROUND_UP(buf_size, PAGE_SIZE);
 	sema_init(&dma->buf_sem, 0);
@@ -647,6 +741,7 @@ static int rp1_pio_sm_config_xfer_internal(struct rp1_pio_client *client, uint s
 	chan_name[1] = 'x';
 	chan_name[2] = '0' + sm;
 	chan_name[3] = '\0';
+	memcpy(dma->chan_name, chan_name, sizeof(dma->chan_name));
 
 	dma->chan = dma_request_chan(dev, chan_name);
 	if (IS_ERR(dma->chan)) {
@@ -736,9 +831,7 @@ static int rp1_pio_sm_tx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 	struct device *dev = &pdev->dev;
 	int ret = 0;
 
-	/* Clean the slate - we're running synchronously */
-	dma->head_idx = 0;
-	dma->tail_idx = 0;
+	rp1_pio_dma_start_xfer(dma, bytes, true);
 
 	while (bytes > 0) {
 		size_t copy_bytes = min(bytes, dma->buf_size);
@@ -747,8 +840,10 @@ static int rp1_pio_sm_tx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 		/* grab the next free buffer, waiting if they're all full */
 		if (dma->head_idx - dma->tail_idx == dma->buf_count) {
 			if (down_timeout(&dma->buf_sem,
-				msecs_to_jiffies(1000))) {
-				dev_err(dev, "DMA bounce timed out\n");
+				msecs_to_jiffies(rp1_pio_dma_wait_timeout_ms))) {
+				rp1_pio_log_dma_state(dev, dma, "DMA bounce timed out",
+						      -ETIMEDOUT);
+				ret = -ETIMEDOUT;
 				break;
 			}
 			dma->tail_idx++;
@@ -757,10 +852,12 @@ static int rp1_pio_sm_tx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 		dbi = &dma->bufs[dma->head_idx % dma->buf_count];
 
 		sg_dma_len(&dbi->sgl) = copy_bytes;
+		dma->xfer_last_submit_bytes = copy_bytes;
 
-		ret = copy_from_user(dbi->buf, userbuf, copy_bytes);
-		if (ret < 0)
+		if (copy_from_user(dbi->buf, userbuf, copy_bytes)) {
+			ret = -EFAULT;
 			break;
+		}
 
 		userbuf += copy_bytes;
 
@@ -769,7 +866,8 @@ static int rp1_pio_sm_tx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 					       DMA_PREP_INTERRUPT | DMA_CTRL_ACK |
 					       DMA_PREP_FENCE);
 		if (!desc) {
-			dev_err(dev, "DMA preparation failed\n");
+			rp1_pio_log_dma_state(dev, dma, "DMA preparation failed",
+					      -EIO);
 			ret = -EIO;
 			break;
 		}
@@ -779,20 +877,28 @@ static int rp1_pio_sm_tx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 
 		/* Submit the buffer - the callback will kick the semaphore */
 		ret = dmaengine_submit(desc);
-		if (ret < 0)
+		if (ret < 0) {
+			rp1_pio_log_dma_state(dev, dma, "dmaengine_submit failed",
+					      ret);
 			break;
+		}
+		rp1_pio_log_dma_submit(dev, dma, ret);
 		ret = 0;
 
 		dma_async_issue_pending(dma->chan);
 
 		dma->head_idx++;
+		dma->xfer_submitted_bytes += copy_bytes;
+		dma->xfer_last_submit_bytes = copy_bytes;
 		bytes -= copy_bytes;
 	}
 
 	/* Block for completion */
 	while (dma->tail_idx != dma->head_idx) {
-		if (down_timeout(&dma->buf_sem, msecs_to_jiffies(1000))) {
-			dev_err(dev, "DMA wait timed out\n");
+		if (down_timeout(&dma->buf_sem,
+				 msecs_to_jiffies(rp1_pio_dma_wait_timeout_ms))) {
+			rp1_pio_log_dma_state(dev, dma, "DMA wait timed out",
+					      -ETIMEDOUT);
 			ret = -ETIMEDOUT;
 			break;
 		}
@@ -810,9 +916,7 @@ static int rp1_pio_sm_rx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 	struct device *dev = &pdev->dev;
 	int ret = 0;
 
-	/* Clean the slate - we're running synchronously */
-	dma->head_idx = 0;
-	dma->tail_idx = 0;
+	rp1_pio_dma_start_xfer(dma, bytes, true);
 
 	while (bytes || dma->tail_idx != dma->head_idx) {
 		size_t copy_bytes = min(bytes, dma->buf_size);
@@ -824,16 +928,18 @@ static int rp1_pio_sm_rx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 		 */
 		if (!bytes || dma->head_idx - dma->tail_idx == dma->buf_count) {
 			if (down_timeout(&dma->buf_sem,
-				msecs_to_jiffies(1000))) {
-				dev_err(dev, "DMA wait timed out\n");
+				msecs_to_jiffies(rp1_pio_dma_wait_timeout_ms))) {
+				rp1_pio_log_dma_state(dev, dma, "DMA wait timed out",
+						      -ETIMEDOUT);
 				ret = -ETIMEDOUT;
 				break;
 			}
 
 			dbi = &dma->bufs[dma->tail_idx++ % dma->buf_count];
-			ret = copy_to_user(userbuf, dbi->buf, sg_dma_len(&dbi->sgl));
-			if (ret < 0)
+			if (copy_to_user(userbuf, dbi->buf, sg_dma_len(&dbi->sgl))) {
+				ret = -EFAULT;
 				break;
+			}
 			userbuf += sg_dma_len(&dbi->sgl);
 
 			if (!bytes)
@@ -842,12 +948,14 @@ static int rp1_pio_sm_rx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 
 		dbi = &dma->bufs[dma->head_idx % dma->buf_count];
 		sg_dma_len(&dbi->sgl) = copy_bytes;
+		dma->xfer_last_submit_bytes = copy_bytes;
 		desc = dmaengine_prep_slave_sg(dma->chan, &dbi->sgl, 1,
 					       DMA_DEV_TO_MEM,
 					       DMA_PREP_INTERRUPT | DMA_CTRL_ACK |
 					       DMA_PREP_FENCE);
 		if (!desc) {
-			dev_err(dev, "DMA preparation failed\n");
+			rp1_pio_log_dma_state(dev, dma, "DMA preparation failed",
+					      -EIO);
 			ret = -EIO;
 			break;
 		}
@@ -857,10 +965,16 @@ static int rp1_pio_sm_rx_user(struct rp1_pio_device *pio, struct dma_info *dma,
 
 		/* Submit the buffer - the callback will kick the semaphore */
 		ret = dmaengine_submit(desc);
-		if (ret < 0)
+		if (ret < 0) {
+			rp1_pio_log_dma_state(dev, dma, "dmaengine_submit failed",
+					      ret);
 			break;
+		}
+		rp1_pio_log_dma_submit(dev, dma, ret);
 
 		dma->head_idx++;
+		dma->xfer_submitted_bytes += copy_bytes;
+		dma->xfer_last_submit_bytes = copy_bytes;
 		dma_async_issue_pending(dma->chan);
 
 		bytes -= copy_bytes;
@@ -883,8 +997,8 @@ static int rp1_pio_sm_xfer_data32_user(struct rp1_pio_client *client, void *para
 
 	if (args->dir == RP1_PIO_DIR_TO_SM)
 		return rp1_pio_sm_tx_user(pio, dma, args->data, args->data_bytes);
-	else
-		return rp1_pio_sm_rx_user(pio, dma, args->data, args->data_bytes);
+
+	return rp1_pio_sm_rx_user(pio, dma, args->data, args->data_bytes);
 }
 
 static int rp1_pio_sm_xfer_data_user(struct rp1_pio_client *client, void *param)
@@ -919,34 +1033,43 @@ int rp1_pio_sm_xfer_data(struct rp1_pio_client *client, uint sm, uint dir,
 	struct dma_buf_info *dbi = NULL;
 	struct scatterlist sg;
 	struct dma_info *dma;
+	enum dma_transfer_direction dma_dir;
 	int ret = 0;
 
 	if (sm >= RP1_PIO_SMS_COUNT || dir >= RP1_PIO_DIR_COUNT)
 		return -EINVAL;
 
 	dma = &pio->dma_configs[sm][dir];
+	rp1_pio_dma_start_xfer(dma, data_bytes, false);
 
 	if (!dma_addr) {
+		if (!dma->buf_count || data_bytes > dma->buf_size)
+			return -EINVAL;
+
 		dxs = kmalloc(sizeof(*dxs), GFP_KERNEL);
+		if (!dxs)
+			return -ENOMEM;
+
 		dxs->dma = dma;
 		dxs->callback = callback;
 		dxs->callback_param = param;
 		callback = rp1_pio_sm_kernel_dma_callback;
 		param = dxs;
 
-		if (!dma->buf_count || data_bytes > dma->buf_size)
-			return -EINVAL;
-
 		/* Grab a dma buffer */
 		if (dma->head_idx - dma->tail_idx == dma->buf_count) {
-			if (down_timeout(&dma->buf_sem, msecs_to_jiffies(1000))) {
-				dev_err(dev, "DMA wait timed out\n");
+			if (down_timeout(&dma->buf_sem,
+					 msecs_to_jiffies(rp1_pio_dma_wait_timeout_ms))) {
+				rp1_pio_log_dma_state(dev, dma, "DMA wait timed out",
+						      -ETIMEDOUT);
+				kfree(dxs);
 				return -ETIMEDOUT;
 			}
 		}
 
 		dbi = &dma->bufs[dma->head_idx % dma->buf_count];
 		dma_addr = dbi->dma_addr;
+		dma->xfer_last_submit_bytes = data_bytes;
 
 		if (dir == PIO_DIR_TO_SM)
 			memcpy(dbi->buf, data, data_bytes);
@@ -955,13 +1078,15 @@ int rp1_pio_sm_xfer_data(struct rp1_pio_client *client, uint sm, uint dir,
 	sg_init_table(&sg, 1);
 	sg_dma_address(&sg) = dma_addr;
 	sg_dma_len(&sg) = data_bytes;
+	dma->xfer_last_submit_bytes = data_bytes;
+	dma_dir = (dir == PIO_DIR_TO_SM) ? DMA_MEM_TO_DEV : DMA_DEV_TO_MEM;
 
 	desc = dmaengine_prep_slave_sg(dma->chan, &sg, 1,
-					   (dir == PIO_DIR_TO_SM) ? DMA_MEM_TO_DEV : DMA_DEV_TO_MEM,
-					   DMA_PREP_INTERRUPT | DMA_CTRL_ACK |
-					   DMA_PREP_FENCE);
+				       dma_dir, DMA_PREP_INTERRUPT |
+				       DMA_CTRL_ACK | DMA_PREP_FENCE);
 	if (!desc) {
-		dev_err(dev, "DMA preparation failed\n");
+		rp1_pio_log_dma_state(dev, dma, "DMA preparation failed", -EIO);
+		kfree(dxs);
 		return -EIO;
 	}
 
@@ -970,11 +1095,15 @@ int rp1_pio_sm_xfer_data(struct rp1_pio_client *client, uint sm, uint dir,
 
 	ret = dmaengine_submit(desc);
 	if (ret < 0) {
-		dev_err(dev, "dmaengine_submit failed (%d)\n", ret);
+		rp1_pio_log_dma_state(dev, dma, "dmaengine_submit failed", ret);
+		kfree(dxs);
 		return ret;
 	}
+	rp1_pio_log_dma_submit(dev, dma, ret);
 
 	dma->head_idx++;
+	dma->xfer_submitted_bytes = data_bytes;
+	dma->xfer_last_submit_bytes = data_bytes;
 	dma_async_issue_pending(dma->chan);
 
 	return 0;
@@ -1044,7 +1173,6 @@ struct rp1_pio_client *rp1_pio_open(void)
 		return ERR_PTR(-ENOMEM);
 
 	client->pio = g_pio;
-
 	return client;
 }
 EXPORT_SYMBOL_GPL(rp1_pio_open);
@@ -1273,7 +1401,7 @@ static int rp1_pio_probe(struct platform_device *pdev)
 	uint32_t op_base = 0;
 	struct device *cdev;
 	char dev_name[16];
-	void *p;
+	void __iomem *p;
 	int ret;
 	int i;
 
