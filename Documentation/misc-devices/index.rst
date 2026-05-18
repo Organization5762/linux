@@ -24,6 +24,7 @@ fit into other categories.
    mrvl_cn10k_dpi
    oxsemi-tornado
    pci-endpoint-test
+   rp1-hub75
    spear-pcie-gadget
    tps6594-pfsm
    uacce
